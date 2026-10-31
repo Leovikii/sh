@@ -71,6 +71,9 @@ printf -v PARSED '%b' "$PARSED"
 read -r SOURCE OPTIONS < <(configured_entry "$TARGET")
 [[ ,$OPTIONS, == *,credentials="$CREDENTIAL",* && ,$OPTIONS, == *,vers=3,* && ,$OPTIONS, == *,soft,* ]]
 [[ ,$OPTIONS, == *,x-systemd.automount,* && ,$OPTIONS, != *,noauto,* ]]
+for option in _netdev nofail x-systemd.mount-timeout=15s x-systemd.idle-timeout=60s echo_interval=5; do
+    [[ ,$OPTIONS, == *,"$option",* ]]
+done
 AUTO_UNIT=$(unit_name "$TARGET" automount)
 MOUNT_UNIT=$(unit_name "$TARGET" mount)
 grep -Fxq "start $AUTO_UNIT" "$TEST_DIR/systemctl.log"
@@ -104,7 +107,7 @@ RELOAD_RESULT=1 expect_failure save_entry "$TARGET" '//10.9.6.2/other' "$OPTIONS
 cmp "$TEST_DIR/before-reload" "$FSTAB"
 RELOAD_RESULT=124 expect_failure save_entry "$TARGET" '//10.9.6.2/other' "$OPTIONS"
 cmp "$TEST_DIR/before-reload" "$FSTAB"
-printf '10.9.6.2:/OMV %s nfs defaults 0 0 #nfs-mount.sh\n' "$(fstab_escape "$TEST_DIR/manual")" >> "$FSTAB"
+printf '/dev/manual %s ext4 defaults 0 0 #other-tool\n' "$(fstab_escape "$TEST_DIR/manual")" >> "$FSTAB"
 cp "$FSTAB" "$TEST_DIR/with-manual"
 expect_failure save_entry "$TEST_DIR/manual" '//10.9.6.2/OMV' "$OPTIONS"
 cmp "$TEST_DIR/with-manual" "$FSTAB"
