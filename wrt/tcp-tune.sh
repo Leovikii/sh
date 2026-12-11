@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version=0.1.0
+version=0.1.0-alpha.3
 state=/etc/tcp-tune
 config=/etc/sysctl.d/99-tcp-tune.conf
 proc=/proc/sys/net/ipv4
@@ -11,7 +11,7 @@ usage() {
         'sh tcp-tune.sh    打开菜单' \
         'sh tcp-tune.sh [--apply] --role client|server --rtt MS [--down MBPS] [--up MBPS]' \
         'RTT 填常见上沿，单位 ms。上下行按客户端视角填写，单位 Mbps，至少填一项。' \
-        '携带参数时默认生成建议。--apply 应用，--restore 恢复上次配置，--status 查看备份。'
+        '携带参数时默认生成建议。--apply 确认后应用，--restore 恢复，--status 查看备份。'
 }
 
 menu() {
@@ -153,7 +153,7 @@ publish() {
 
 write_runtime() {
     while IFS=' ' read -r key low initial high extra; do
-        case $key in tcp_rmem|tcp_wmem) ;; *) return 1 ;; esac
+        case $key in tcp_rmem|tcp_wmem|tcp_mem) ;; *) return 1 ;; esac
         case $low:$initial:$high in *[!0-9:]*) return 1 ;; esac
         [ -n "$low" ] && [ -n "$initial" ] && [ -n "$high" ] && [ -z "$extra" ] || return 1
         printf '%s %s %s\n' "$low" "$initial" "$high" > "$proc/$key" || return 1
@@ -179,9 +179,9 @@ restore_backup() {
 }
 
 apply_config() {
-    updates=$(printf '%s\n' "$plan" | run awk '/^net\.ipv4\.tcp_[rw]mem = / {
+    updates=$(printf '%s\n' "$plan" | run awk '/^net\.ipv4\.tcp_([rw]mem|mem) / && $5 == "->" {
         sub(/^net\.ipv4\./, "", $1)
-        print $1, $3, $4, $5
+        print $1, $6, $7, $8
     }')
     [ -n "$updates" ] || fail '没有可应用的配置'
 
@@ -207,6 +207,7 @@ apply_config() {
             if (result < 0) exit 1
             if ("tcp_rmem" in changes) print changes["tcp_rmem"]
             if ("tcp_wmem" in changes) print changes["tcp_wmem"]
+            if ("tcp_mem" in changes) print changes["tcp_mem"]
         }
     ' > "$config_tmp" || fail '无法生成配置'
     stage=$(run mktemp -d "$state/backup.XXXXXX") || fail '无法创建备份'
@@ -307,14 +308,18 @@ configure "$mode"
 }
 
 calculate() {
-LC_ALL=C TCP_RTT=$rtt TCP_DOWN=$down TCP_UP=$up run awk -v role="$role" -v proc="$proc" '
+page_size=
+if [ "$role" = server ] && has_tool getconf; then
+    page_size=$(run getconf PAGESIZE 2>/dev/null)
+fi
+LC_ALL=C TCP_RTT=$rtt TCP_DOWN=$down TCP_UP=$up run awk -v role="$role" -v proc="$proc" -v page_size="$page_size" '
 function positive(value) {
     return value ~ /^[0-9]+([.][0-9]+)?$/ && length(value) <= 15 && value + 0 > 0
 }
 
 function read_buffer(index_, name, speed,    path, i) {
     path = proc "/" name
-    if ((getline < path) != 1 || NF != 3 || $3 !~ /^[0-9]+$/) {
+    if ((getline < path) != 1 || NF != 3 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/) {
         printf "无法读取 %s\n", path > "/dev/stderr"
         exit 1
     }
@@ -334,6 +339,42 @@ function read_buffer(index_, name, speed,    path, i) {
         increase += target[index_] - current[index_]
 }
 
+function plan_tcp_mem(    path, low_mib, pressure_mib, high_mib, low, pressure, high) {
+    if (total < 192 * mib) return
+    if (total < 384 * mib) low_mib = 16
+    else if (total < 896 * mib) low_mib = 32
+    else if (total < 1792 * mib) low_mib = 64
+    else low_mib = 96
+
+    pressure_mib = low_mib * 1.5
+    high_mib = low_mib * 2
+    if (available - increase < 2 * high_mib * mib)
+        return
+    if (page_size !~ /^[1-9][0-9]*$/) {
+        page_size = 0
+        while ((getline < "/proc/self/smaps") > 0) {
+            if ($1 == "KernelPageSize:" && $3 == "kB" && $2 > 0) {
+                page_size = $2 * 1024
+                break
+            }
+        }
+        close("/proc/self/smaps")
+    }
+    if (page_size <= 0 || (low_mib * mib) % page_size || (pressure_mib * mib) % page_size)
+        return
+    low = low_mib * mib / page_size
+    pressure = pressure_mib * mib / page_size
+    high = high_mib * mib / page_size
+    path = proc "/tcp_mem"
+    if ((getline < path) != 1 || NF != 3 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/)
+        return
+    close(path)
+    if ($1 > low || $2 > pressure || $3 > high)
+        return
+    printf "net.ipv4.tcp_mem %s %s %s -> %.0f %.0f %.0f （页，%.0f / %.0f / %.0f MiB）\n",
+        $1, $2, $3, low, pressure, high, low_mib, pressure_mib, high_mib
+}
+
 BEGIN {
     rtt = ENVIRON["TCP_RTT"]
     down = ENVIRON["TCP_DOWN"]
@@ -347,10 +388,8 @@ BEGIN {
     mib = 1048576
     tier_count = split("4 8 16 32 48 64", tiers)
     while ((getline < "/proc/meminfo") > 0) {
-        if ($1 == "MemAvailable:") {
-            available = $2 * 1024
-            break
-        }
+        if ($1 == "MemTotal:") total = $2 * 1024
+        if ($1 == "MemAvailable:") available = $2 * 1024
     }
     close("/proc/meminfo")
 
@@ -360,20 +399,19 @@ BEGIN {
     if (send != "") read_buffer(++count, "tcp_wmem", send)
 
     for (i = 1; i <= count; i++) {
-        printf "%s  当前 %.0f B  有效窗口 %.0f B  两倍窗口 %.0f B\n",
-            names[i], current[i], window[i], required[i]
-        if (target[i]) printf "档位 %.0f MiB\n", target[i] / mib
         if (!target[i] && current[i] < required[i]) {
-            print "所需上限超过 64 MiB 档位"
+            print names[i] " 所需上限超过 64 MiB 档位"
             incomplete = 1
         } else if (target[i] > current[i] && (available == "" || increase > available)) {
-            print (available == "" ? "无法读取可用内存" : "上限增量超过可用内存")
+            print names[i], (available == "" ? "无法读取可用内存" : "上限增量超过可用内存")
             incomplete = 1
         } else {
             suggested = (target[i] > current[i] ? target[i] : current[i])
-            printf "net.ipv4.%s = %s %.0f\n", names[i], prefix[i], suggested
+            printf "net.ipv4.%s %s %.0f -> %s %.0f （字节）\n",
+                names[i], prefix[i], current[i], prefix[i], suggested
         }
     }
+    if (!incomplete && role == "server") plan_tcp_mem()
     exit (incomplete ? 1 : 0)
 }'
 }
@@ -384,28 +422,20 @@ start_application() {
 }
 
 configure() {
-    if [ "$1" = apply ]; then
-        start_application
-    else
-        require_tools awk
-    fi
+    require_tools awk
     plan=$(calculate)
     result=$?
     [ -z "$plan" ] || printf '\n%s\n' "$plan"
     [ "$result" -eq 0 ] || return "$result"
 
-    case $1 in
-        apply) apply_config ;;
-        guided)
-            printf '\n应用以上配置？ [y/N] '
-            IFS= read -r answer || return 0
-            case $answer in y|Y) ;; *) return 0 ;; esac
-            start_application
-            checked_plan=$(calculate) || fail '无法重新生成配置，请重新开始调优'
-            [ "$checked_plan" = "$plan" ] || fail '系统参数已变化，请重新开始调优'
-            apply_config
-            ;;
-    esac
+    [ "$1" != plan ] || return 0
+    printf '\n备份原配置并立即应用上述 TCP 参数？ [y/N] '
+    IFS= read -r answer || return 0
+    case $answer in y|Y) ;; *) return 0 ;; esac
+    start_application
+    checked_plan=$(calculate) || fail '无法重新生成配置，请重新开始调优'
+    [ "$checked_plan" = "$plan" ] || fail '系统参数已变化，请重新开始调优'
+    apply_config
 }
 
 main "$@"
