@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version=0.1.0-alpha.3
+version=0.1.0-alpha.4
 state=/etc/tcp-tune
 config=/etc/sysctl.d/99-tcp-tune.conf
 proc=/proc/sys/net/ipv4
@@ -9,8 +9,9 @@ lock=/var/run/tcp-tune.lock
 usage() {
     printf '%s\n' \
         'sh tcp-tune.sh    打开菜单' \
-        'sh tcp-tune.sh [--apply] --role client|server --rtt MS [--down MBPS] [--up MBPS]' \
-        'RTT 填常见上沿，单位 ms。上下行按客户端视角填写，单位 Mbps，至少填一项。' \
+        'sh tcp-tune.sh [--apply] [--tcp-mem] --rtt MS [--receive MBPS] [--send MBPS]' \
+        'RTT 填常见上沿，单位 ms。接收和发送按本机视角填写，单位 Mbps，至少填一项。' \
+        '--tcp-mem 同时调整本机全局 TCP 内存阈值。' \
         '携带参数时默认生成建议。--apply 确认后应用，--restore 恢复，--status 查看备份。'
 }
 
@@ -37,19 +38,17 @@ menu() {
                 ;;
             *) printf '%s\n' '请选择菜单中的选项'; continue ;;
         esac
-        printf '本机角色 [1 客户端 / 2 服务端] '
-        IFS= read -r answer || return 0
-        case $answer in
-            1) role=client ;;
-            2) role=server ;;
-            *) printf '%s\n' '请输入 1 或 2'; continue ;;
-        esac
         printf '常见 RTT 上沿（ms，例如 180） '
         IFS= read -r rtt || return 0
-        printf '客户端下载（Mbps，例如 1000，回车跳过） '
-        IFS= read -r down || return 0
-        printf '客户端上传（Mbps，例如 100，回车跳过） '
-        IFS= read -r up || return 0
+        printf '%s\n' '客户端下载 = 服务端发送，客户端上传 = 服务端接收。'
+        printf '本机接收速率（Mbps，回车跳过） '
+        IFS= read -r receive || return 0
+        printf '本机发送速率（Mbps，回车跳过） '
+        IFS= read -r send || return 0
+        printf '同时调整本机全局 TCP 内存阈值？ [y/N] '
+        IFS= read -r answer || return 0
+        adjust_tcp_mem=
+        case $answer in y|Y) adjust_tcp_mem=1 ;; esac
         (configure guided)
     done
 }
@@ -230,7 +229,7 @@ EOF
         stamp=$(run date -u '+%Y-%m-%dT%H:%M:%SZ') || stamp=未知
     fi
     printf '%s\n' '备份格式=1' "脚本版本=$version" "备份时间=$stamp" "原配置=$original" \
-        "配置路径=$config" "角色=$role" "RTT(ms)=$rtt" "下载(Mbps)=$down" "上传(Mbps)=$up" \
+        "配置路径=$config" "RTT(ms)=$rtt" "接收(Mbps)=$receive" "发送(Mbps)=$send" \
         > "$stage/metadata" || fail '无法保存备份元数据'
     snapshot=$stage
     stage=
@@ -279,13 +278,12 @@ case ${1-} in
         ;;
 esac
 
-mode=plan role= rtt= down= up=
+mode=plan rtt= receive= send= adjust_tcp_mem= role= down= up=
 while [ "$#" -gt 0 ]; do
-    if [ "$1" = --apply ]; then
-        mode=apply
-        shift
-        continue
-    fi
+    case $1 in
+        --apply) mode=apply; shift; continue ;;
+        --tcp-mem) adjust_tcp_mem=1; shift; continue ;;
+    esac
     if [ "$#" -lt 2 ] || [ -z "$2" ]; then
         printf '缺少 %s 的值\n' "$1" >&2
         exit 2
@@ -293,6 +291,8 @@ while [ "$#" -gt 0 ]; do
     case $1 in
         --role) role=$2 ;;
         --rtt) rtt=$2 ;;
+        --receive) receive=$2 ;;
+        --send) send=$2 ;;
         --down) down=$2 ;;
         --up) up=$2 ;;
         *) printf '未知选项 %s\n' "$1" >&2; exit 2 ;;
@@ -300,19 +300,53 @@ while [ "$#" -gt 0 ]; do
     shift 2
 done
 
-case $role in
-    client|server) ;;
-    *) printf '%s\n' '--role 必须是 client 或 server' >&2; exit 2 ;;
-esac
+if [ -n "$role$down$up" ]; then
+    [ -z "$receive$send" ] || fail '--receive / --send 请与旧版 --role / --down / --up 分开使用'
+    case $role in
+        client) receive=$down; send=$up ;;
+        server) receive=$up; send=$down ;;
+        *) printf '%s\n' '--role 必须是 client 或 server' >&2; exit 2 ;;
+    esac
+fi
 configure "$mode"
+}
+
+detect_page_size() {
+    if has_tool getconf; then
+        size=$(run getconf PAGESIZE 2>/dev/null)
+        case $size in ''|0|*[!0-9]*) ;; *) printf '%s\n' "$size"; return ;; esac
+    fi
+    if [ -r /proc/self/smaps ]; then
+        size=$(run awk '/^KernelPageSize:/ && $3 == "kB" && $2 > 0 { print $2 * 1024; exit }' /proc/self/smaps)
+        if [ -n "$size" ]; then printf '%s\n' "$size"; return; fi
+    fi
+    has_tool hexdump || return 1
+    elf=$(run hexdump -n 6 -v -e '1/1 "%u "' /proc/self/exe 2>/dev/null) || return 1
+    run hexdump -v -e '1/1 "%u\n"' /proc/self/auxv 2>/dev/null | run awk -v elf="$elf" '
+        BEGIN {
+            split(elf, header, " ")
+            if (header[1] != 127 || header[2] != 69 || header[3] != 76 || header[4] != 70 ||
+                (header[5] != 1 && header[5] != 2) || (header[6] != 1 && header[6] != 2)) exit 1
+            width = 4 * header[5]
+        }
+        {
+            position = (NR - 1) % width
+            if (header[6] == 1) word += $1 * 256 ^ position
+            else word = word * 256 + $1
+            if (position != width - 1) next
+            if (NR % (2 * width)) tag = word
+            else if (tag == 6 && word > 0) { printf "%.0f\n", word; exit }
+            else if (tag == 0) exit
+            word = 0
+        }
+    '
 }
 
 calculate() {
 page_size=
-if [ "$role" = server ] && has_tool getconf; then
-    page_size=$(run getconf PAGESIZE 2>/dev/null)
-fi
-LC_ALL=C TCP_RTT=$rtt TCP_DOWN=$down TCP_UP=$up run awk -v role="$role" -v proc="$proc" -v page_size="$page_size" '
+[ -z "$adjust_tcp_mem" ] || page_size=$(detect_page_size)
+LC_ALL=C TCP_RTT=$rtt TCP_RECEIVE=$receive TCP_SEND=$send run awk \
+    -v adjust_tcp_mem="$adjust_tcp_mem" -v proc="$proc" -v page_size="$page_size" '
 function positive(value) {
     return value ~ /^[0-9]+([.][0-9]+)?$/ && length(value) <= 15 && value + 0 > 0
 }
@@ -326,6 +360,7 @@ function read_buffer(index_, name, speed,    path, i) {
     close(path)
     names[index_] = name
     prefix[index_] = $1 " " $2
+    initial[index_] = $2 + 0
     current[index_] = $3 + 0
     window[index_] = speed * rtt * 125
     required[index_] = 2 * window[index_]
@@ -340,7 +375,10 @@ function read_buffer(index_, name, speed,    path, i) {
 }
 
 function plan_tcp_mem(    path, low_mib, pressure_mib, high_mib, low, pressure, high) {
-    if (total < 192 * mib) return
+    if (total < 192 * mib) {
+        print "无法生成 tcp_mem（总内存不足或无法读取）"
+        return 1
+    }
     if (total < 384 * mib) low_mib = 16
     else if (total < 896 * mib) low_mib = 32
     else if (total < 1792 * mib) low_mib = 64
@@ -348,40 +386,35 @@ function plan_tcp_mem(    path, low_mib, pressure_mib, high_mib, low, pressure, 
 
     pressure_mib = low_mib * 1.5
     high_mib = low_mib * 2
-    if (available - increase < 2 * high_mib * mib)
-        return
-    if (page_size !~ /^[1-9][0-9]*$/) {
-        page_size = 0
-        while ((getline < "/proc/self/smaps") > 0) {
-            if ($1 == "KernelPageSize:" && $3 == "kB" && $2 > 0) {
-                page_size = $2 * 1024
-                break
-            }
-        }
-        close("/proc/self/smaps")
+    if (available - increase < 2 * high_mib * mib) {
+        print "无法生成 tcp_mem（可用内存不足）"
+        return 1
     }
-    if (page_size <= 0 || (low_mib * mib) % page_size || (pressure_mib * mib) % page_size)
-        return
+    if (page_size <= 0 || (low_mib * mib) % page_size || (pressure_mib * mib) % page_size) {
+        print "无法生成 tcp_mem（无法换算系统页大小）"
+        return 1
+    }
     low = low_mib * mib / page_size
     pressure = pressure_mib * mib / page_size
     high = high_mib * mib / page_size
     path = proc "/tcp_mem"
-    if ((getline < path) != 1 || NF != 3 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/)
-        return
+    if ((getline < path) != 1 || NF != 3 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/) {
+        print "无法生成 tcp_mem（无法读取当前阈值）"
+        return 1
+    }
     close(path)
-    if ($1 > low || $2 > pressure || $3 > high)
-        return
     printf "net.ipv4.tcp_mem %s %s %s -> %.0f %.0f %.0f （页，%.0f / %.0f / %.0f MiB）\n",
         $1, $2, $3, low, pressure, high, low_mib, pressure_mib, high_mib
+    return 0
 }
 
 BEGIN {
     rtt = ENVIRON["TCP_RTT"]
-    down = ENVIRON["TCP_DOWN"]
-    up = ENVIRON["TCP_UP"]
-    if (!positive(rtt) || (down == "" && up == "") ||
-        (down != "" && !positive(down)) || (up != "" && !positive(up))) {
-        print "RTT 和所填的带宽必须是正数，下载和上传至少填一项" > "/dev/stderr"
+    receive = ENVIRON["TCP_RECEIVE"]
+    send = ENVIRON["TCP_SEND"]
+    if (!positive(rtt) || (receive == "" && send == "") ||
+        (receive != "" && !positive(receive)) || (send != "" && !positive(send))) {
+        print "RTT 和所填速率必须是正数，接收和发送至少填一项" > "/dev/stderr"
         exit 2
     }
 
@@ -393,25 +426,25 @@ BEGIN {
     }
     close("/proc/meminfo")
 
-    receive = (role == "client" ? down : up)
-    send = (role == "client" ? up : down)
     if (receive != "") read_buffer(++count, "tcp_rmem", receive)
     if (send != "") read_buffer(++count, "tcp_wmem", send)
 
     for (i = 1; i <= count; i++) {
-        if (!target[i] && current[i] < required[i]) {
+        if (!target[i]) {
             print names[i] " 所需上限超过 64 MiB 档位"
+            incomplete = 1
+        } else if (target[i] < initial[i]) {
+            print names[i] " 目标上限低于当前默认缓冲"
             incomplete = 1
         } else if (target[i] > current[i] && (available == "" || increase > available)) {
             print names[i], (available == "" ? "无法读取可用内存" : "上限增量超过可用内存")
             incomplete = 1
         } else {
-            suggested = (target[i] > current[i] ? target[i] : current[i])
             printf "net.ipv4.%s %s %.0f -> %s %.0f （字节）\n",
-                names[i], prefix[i], current[i], prefix[i], suggested
+                names[i], prefix[i], current[i], prefix[i], target[i]
         }
     }
-    if (!incomplete && role == "server") plan_tcp_mem()
+    if (!incomplete && adjust_tcp_mem) incomplete = plan_tcp_mem()
     exit (incomplete ? 1 : 0)
 }'
 }
