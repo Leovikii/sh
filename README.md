@@ -4,6 +4,7 @@
 
 | 目录 | 内容 |
 | --- | --- |
+| [`debian`](./debian/) | UFW 首次安装与 IPv4、IPv6 双栈端口放行 |
 | [`cachyos`](./cachyos/) | 唤醒管理与字体对比页；初始化配置已迁至 [CachyOS Setup](https://github.com/Leovikii/cachyos-setup) |
 | [`omv`](./omv/) | OpenMediaVault 字幕调轴与组件管理 |
 | [`smb`](./smb/) | 局域网 SMB 交互挂载、保存凭据与开机按需连接 |
