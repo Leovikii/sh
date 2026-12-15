@@ -1,18 +1,21 @@
 # Debian UFW 首次安装
 
-在仓库根目录执行以下命令。通过 SSH 操作时，请先确认服务器实际监听的端口在脚本的 `tcp_ports` 数组内。保留当前会话，另开连接验证登录后再断开。
+## 一键下载并运行
 
 ```bash
-sudo SSH_CONNECTION="${SSH_CONNECTION:-}" bash debian/setup-ufw.sh
+curl -fsSLO https://raw.githubusercontent.com/Leovikii/sh/main/debian/setup-ufw.sh && sudo bash setup-ufw.sh
 ```
 
-已安装 UFW 时，脚本提示后退出，即使防火墙未启用也不会修改配置。首次安装要求系统已有 IPv6 地址（含回环地址）。传入 `SSH_CONNECTION` 可让脚本检查当前 SSH 端口。
+已安装 UFW 时，脚本提示后退出，即使防火墙未启用也不会修改配置。首次安装要求系统已有 IPv6 地址（含回环地址）。
+
+脚本在安装前和启用防火墙前自动检查 OpenSSH 的监听端口，支持多个端口和 systemd 套接字激活。只有检测到 SSH 监听 22 时才会为它放行 22/TCP。未检测到 SSH 监听端口时，脚本会停止。远程操作时，请保留当前会话，另开连接验证登录后再断开。
 
 脚本默认拒绝入站、允许出站，向所有 IPv4 和 IPv6 来源放行以下端口，随后启用 UFW 并显示状态。
 
 | 协议 | 端口 | 脚本配置 |
 | --- | --- | --- |
-| TCP | 22、80、443、8443 | `tcp_ports` |
+| TCP | SSH 实际监听端口 | 自动检测 |
+| TCP | 80、443、8443 | `tcp_ports` |
 | UDP | 443、8443 | `udp_ports` |
 
 如果 8443 上的服务只使用 TCP，可在运行前从 `udp_ports` 中移除 8443。脚本保留已有规则，卸载后重装时请检查历史配置。

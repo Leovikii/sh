@@ -8,7 +8,7 @@ die() {
     exit 1
 }
 
-tcp_ports=(22 80 443 8443)
+tcp_ports=(80 443 8443)
 udp_ports=(443 8443)
 if state=$(dpkg-query -W -f='${db:Status-Status}' ufw 2>/dev/null); then
     case "$state" in
@@ -23,11 +23,27 @@ else
 fi
 
 (( EUID == 0 )) || die "请使用 root 权限运行。"
-if [[ -n ${SSH_CONNECTION:-} ]]; then
-    ssh_port=${SSH_CONNECTION##* }
-    [[ " ${tcp_ports[*]} " == *" $ssh_port "* ]] ||
-        die "当前 SSH 端口 $ssh_port 不在 TCP 放行列表中，请先将它加入 tcp_ports。"
-fi
+
+detect_ssh_ports() {
+    local listeners sockets=""
+    listeners=$(ss -H -ltnp) || die "无法读取 TCP 监听端口，请检查 iproute2。"
+    # 使用套接字激活时，监听进程可能只有 systemd。
+    if [[ -d /run/systemd/system ]]; then
+        sockets=$(systemctl list-sockets --no-legend --no-pager --full) ||
+            die "无法检查 systemd 的 SSH 监听端口。"
+    fi
+    ssh_ports=$(awk '
+        function emit_port(addr) {
+            if (sub(/^.*:/, "", addr) && addr ~ /^[0-9]+$/ && addr+0 > 0 && addr+0 <= 65535)
+                print addr
+        }
+        $1 == "LISTEN" && /\("sshd",/ { emit_port($4) }
+        $2 ~ /^sshd?[.]socket$/ { emit_port($1) }
+    ' <<< "$listeners"$'\n'"$sockets" | sort -nu) || die "解析 SSH 端口失败。"
+    [[ -n $ssh_ports ]] || die "未检测到 SSH 监听端口，请检查 ssh.service 或 ssh.socket。"
+}
+
+detect_ssh_ports
 grep -q . /proc/net/if_inet6 ||
     die "未检测到 IPv6 地址，请先检查系统双栈配置。"
 
@@ -39,6 +55,13 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y ufw
 config=/etc/default/ufw
 sed -i -E 's/^[[:space:]]*IPV6=.*/IPV6=yes/' "$config"
 grep -qx 'IPV6=yes' "$config" || die "请检查 $config 中的 IPV6 配置。"
+
+# 安装期间监听端口可能变化，启用前再次确认。
+detect_ssh_ports
+echo "检测到 SSH TCP 端口：${ssh_ports//$'\n'/, }"
+while read -r port; do
+    [[ " ${tcp_ports[*]} " == *" $port "* ]] || tcp_ports+=("$port")
+done <<< "$ssh_ports"
 
 ufw default deny incoming
 ufw default allow outgoing
