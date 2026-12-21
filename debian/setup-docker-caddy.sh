@@ -4,9 +4,9 @@ export LC_ALL=C
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 components=(docker caddy)
-declare -A packages=([docker]=docker.io [caddy]=caddy)
-declare -A results
-missing=()
+declare -A results=([docker]="已安装，跳过" [caddy]="已安装，跳过")
+docker_packages=()
+caddy_packages=()
 status=0
 
 installed() {
@@ -15,24 +15,44 @@ installed() {
         [[ $state == installed ]]
 }
 
-present() {
-    case "$1" in
-        docker) installed docker.io || installed docker-ce || command -v dockerd >/dev/null ;;
-        caddy)  installed caddy || command -v caddy >/dev/null ;;
-    esac
+. /etc/os-release
+trixie=false
+if [[ $ID == debian && ${VERSION_ID:-} == 13 ]]; then
+    trixie=true
+fi
+
+# 避免将 Debian 软件包与 Docker CE 或手动安装的引擎混用。
+if installed docker-ce || installed docker-ce-cli || installed containerd.io ||
+    installed docker-compose-plugin || installed docker-buildx-plugin ||
+    { ! installed docker.io && command -v dockerd >/dev/null; }; then
+    results[docker]="检测到外部 Docker 组件，跳过 APT 安装"
+else
+    installed docker.io || docker_packages+=(docker.io)
+    if $trixie; then
+        for package in docker-cli docker-compose docker-buildx; do
+            installed "$package" || docker_packages+=("$package")
+        done
+    fi
+fi
+installed caddy || command -v caddy >/dev/null || caddy_packages+=(caddy)
+
+install_missing() {
+    local name=$1 package
+    shift
+    (( $# )) || return 0
+    echo "正在安装 $*…"
+    results[$name]="安装失败"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove "$@" || return 1
+    for package in "$@"; do
+        installed "$package" || return 1
+    done
+    results[$name]="安装成功"
 }
 
-for name in "${components[@]}"; do
-    if present "$name"; then
-        results[$name]="已安装，跳过"
-    else
-        missing+=("$name")
-        results[$name]="未安装"
-    fi
-    echo "$name：${results[$name]}"
-done
+(( ${#docker_packages[@]} == 0 )) || results[docker]="缺少 ${docker_packages[*]}"
+(( ${#caddy_packages[@]} == 0 )) || results[caddy]="未安装"
 
-if (( ${#missing[@]} )); then
+if (( ${#docker_packages[@]} + ${#caddy_packages[@]} )); then
     if (( EUID != 0 )); then
         echo "请使用 root 权限安装缺失的组件。" >&2
         status=1
@@ -40,17 +60,27 @@ if (( ${#missing[@]} )); then
         echo "更新软件包索引失败，未执行安装。" >&2
         status=1
     else
-        for name in "${missing[@]}"; do
-            package=${packages[$name]}
-            echo "正在安装 $package…"
-            if DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove "$package" &&
-                installed "$package"; then
-                results[$name]="安装成功"
-            else
-                results[$name]="安装失败"
-                status=1
-            fi
-        done
+        install_missing docker "${docker_packages[@]}" || status=1
+        install_missing caddy "${caddy_packages[@]}" || status=1
+    fi
+fi
+
+verify() {
+    if ! "$@" >/dev/null 2>&1; then
+        echo "验证失败：$*，请检查对应组件及软件源。" >&2
+        verification_failed=true
+    fi
+}
+
+if $trixie; then
+    verification_failed=false
+    verify dockerd --version
+    verify docker --version
+    verify docker compose version
+    verify docker buildx version
+    if $verification_failed; then
+        results[docker]+="，命令验证失败"
+        status=1
     fi
 fi
 

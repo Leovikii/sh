@@ -10,9 +10,11 @@
 curl -fsSLO https://raw.githubusercontent.com/Leovikii/sh/main/debian/setup-docker-caddy.sh && sudo bash setup-docker-caddy.sh
 ```
 
-脚本使用系统已配置的 APT 软件源安装缺失的 `docker.io` 和 `caddy`。已安装的组件会跳过，全部存在时无需更新软件包索引。Docker 按本机引擎检测，仅有客户端时仍会尝试安装引擎。若安装需要卸载其他软件包，APT 会中止该项安装。
+Debian 13 上，脚本显式安装 `docker.io`（引擎）、`docker-cli`（命令行）、`docker-compose`（Compose V2）、`docker-buildx`（镜像构建）和 `caddy`。即使 APT 关闭了推荐依赖，也能补齐这些组件。重跑只安装缺包，全部存在时跳过索引更新。其他 Debian 版本沿用 `docker.io` 和 `caddy` 的安装方式。
 
-安装结束后分别显示安装结果和 systemd 服务状态。安装失败时返回非零退出码。软件包可能自动启动服务，若 Caddy 未启动，请检查 80 端口占用和 `journalctl -u caddy`。
+脚本使用系统已配置的 APT 源，不添加第三方源。检测到 Docker CE 相关包或手动安装的引擎时，会跳过 Docker 安装，缺失组件请从原渠道补齐。Docker 和 Caddy 分开安装，若需要卸载其他软件包，APT 会中止该项安装。
+
+Debian 13 上还会验证 `dockerd --version`、`docker --version`、`docker compose version` 和 `docker buildx version`。安装或命令验证失败时返回非零退出码。脚本单独显示 systemd 服务状态，不主动启停服务。软件包可能自动启动服务，若 Caddy 未启动，请检查 80 端口占用和 `journalctl -u caddy`。
 
 ## UFW 首次安装
 
