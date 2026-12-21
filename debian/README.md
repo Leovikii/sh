@@ -1,6 +1,22 @@
-# Debian UFW 首次安装
+# Debian 安装脚本
 
-## 一键下载并运行
+## 一键安装 Docker 和 Caddy
+
+已下载仓库时，在仓库根目录运行 `sudo bash debian/setup-docker-caddy.sh`。使用 root 账户时可省略 `sudo`。
+
+如果系统已安装 `curl`，也可以直接下载运行。
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/Leovikii/sh/main/debian/setup-docker-caddy.sh && sudo bash setup-docker-caddy.sh
+```
+
+脚本使用系统已配置的 APT 软件源安装缺失的 `docker.io` 和 `caddy`。已安装的组件会跳过，全部存在时无需更新软件包索引。Docker 按本机引擎检测，仅有客户端时仍会尝试安装引擎。若安装需要卸载其他软件包，APT 会中止该项安装。
+
+安装结束后分别显示安装结果和 systemd 服务状态。安装失败时返回非零退出码。软件包可能自动启动服务，若 Caddy 未启动，请检查 80 端口占用和 `journalctl -u caddy`。
+
+## UFW 首次安装
+
+### 一键下载并运行
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/Leovikii/sh/main/debian/setup-ufw.sh && sudo bash setup-ufw.sh
