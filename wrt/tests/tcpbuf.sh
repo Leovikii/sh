@@ -12,7 +12,8 @@ touch etc/openwrt_release
 echo 'Uid: 0 0 0 0' > proc/self/status
 echo 'MemTotal: 2097152 kB' > proc/meminfo
 proc=proc/sys/net/ipv4/tcp_rmem
-echo 1 > proc/sys/net/ipv4/tcp_moderate_rcvbuf
+auto=proc/sys/net/ipv4/tcp_moderate_rcvbuf
+printf 1 > "$auto"
 config=etc/sysctl.d/99-tcpbuf.conf
 old='8192 262144 6291456'
 echo "$old" > "$proc"
@@ -25,7 +26,7 @@ run_menu '\n'
 grep -Fxq "当前值  $old" output
 grep -Fxq '目标值  8192 262144 33554432' output
 grep -q '备份并应用' output
-if grep -q '请选择' output; then exit 1; fi
+if grep -Eq '请选择|注意' output; then exit 1; fi
 [ ! -e "$config" ] && [ "$(cat "$proc")" = "$old" ] || exit 1
 run_menu 'y\n'
 grep -q '已应用' output
@@ -77,7 +78,10 @@ run_menu 'y\n'
 grep -q '无需调整' output
 [ ! -e "$config" ]
 echo '4096 131072 67108864' > "$proc"
-echo 0 > proc/sys/net/ipv4/tcp_moderate_rcvbuf
+rm "$auto"
+run_menu '\n'
+grep -q '无法读取 TCP 接收缓冲区自动调节状态' output
+echo 0 > "$auto"
 run_menu '\n'
 grep -q '调低' output
 grep -q '可能无效' output

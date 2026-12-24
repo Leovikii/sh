@@ -134,9 +134,11 @@ else
         awk -v a="$high" -v b="$limit" 'BEGIN {
             printf "接收上限%s  %.2f MiB → %.2f MiB\n", (a>b ? "调低" : "调高"), a/1048576, b/1048576
         }'
-        if ! read -r auto < /proc/sys/net/ipv4/tcp_moderate_rcvbuf || [ "$auto" != 1 ]; then
-            printf '注意：未检测到 TCP 接收缓冲区自动调节已开启，调整上限可能无效。\n'
-        fi
+        case "$(cat /proc/sys/net/ipv4/tcp_moderate_rcvbuf 2>/dev/null)" in
+            1) ;;
+            0) printf '注意：TCP 接收缓冲区自动调节已关闭，调整上限可能无效。\n' ;;
+            *) printf '注意：无法读取 TCP 接收缓冲区自动调节状态。\n' ;;
+        esac
     fi
 fi
 if [ -z "$saved" ]; then
