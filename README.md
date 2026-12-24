@@ -4,7 +4,7 @@
 
 | 目录 | 内容 |
 | --- | --- |
-| [`debian`](./debian/) | Docker 和 Caddy 一键安装、UFW 首次安装与 IPv4、IPv6 双栈端口放行 |
+| [`debian`](./debian/) | Docker 和 Caddy 一键安装、UFW 双栈端口放行、TCP 调优（BBR + FQ） |
 | [`omv`](./omv/) | OpenMediaVault 字幕调轴与组件管理 |
 | [`smb`](./smb/) | 局域网 SMB 交互挂载、保存凭据与开机按需连接 |
 | [`renewx`](./renewx/) | RenewX 部署工具 |
