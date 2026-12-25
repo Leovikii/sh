@@ -31,7 +31,7 @@ grep -q '备份目录不能是符号链接' out
 cmp original "$config"
 rm etc/tcp-tune
 
-[ "$(sh run.sh -V)" = 0.1.0 ]
+[ "$(sh run.sh -V)" = 0.1.1 ]
 sh run.sh --help | grep -q -- '--version'
 if sh run.sh --foo 2>err; then exit 1; fi
 grep -q '未知选项' err
@@ -137,6 +137,31 @@ printf 'y\n' | sh run.sh --apply --tcp-mem
 sh run.sh --restore
 [ "$(cat "$proc/tcp_mem")" = '18000 20000 41000' ]
 printf 'MemTotal: 988160 kB\nMemAvailable: 280000 kB\n' > proc/meminfo
+sh run.sh --tcp-mem > plan
+grep -q '可用内存较低' plan
+grep -q -- '-> 16384 24576 36864 ' plan
+
+# 同一台 965 MiB 主机，可用内存变化或缺失只影响提示。
+echo '4096 131072 6291456' > "$proc/tcp_rmem"
+echo '4096 16384 4194304' > "$proc/tcp_wmem"
+echo '10284 13712 20568' > "$proc/tcp_mem"
+set -- --tcp-mem --rtt 160 --receive 1000 --send 1000
+for available in 700000 336832 0 missing; do
+    echo 'MemTotal: 988500 kB' > proc/meminfo
+    if [ "$available" != missing ]; then echo "MemAvailable: $available kB" >> proc/meminfo; fi
+    sh run.sh "$@" > plan
+    grep -q 'tcp_rmem .* -> 4096 131072 50331648 ' plan
+    grep -q 'tcp_wmem .* -> 4096 16384 50331648 ' plan
+    grep -q 'tcp_mem .* -> 16384 24576 36864 ' plan
+    case $available in
+        0) grep -q '可用内存较低' plan ;;
+        missing) grep -q '无法读取可用内存' plan ;;
+    esac
+done
+sh run.sh --apply -y "$@" > out
+[ "$(cat "$proc/tcp_mem")" = '16384 24576 36864' ]
+sh run.sh --restore
+echo 'MemTotal: 195584 kB' > proc/meminfo
 if sh run.sh --tcp-mem; then exit 1; fi
 
 echo '1 2 3' > "$proc/tcp_mem"

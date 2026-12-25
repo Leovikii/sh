@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version=0.1.0
+version=0.1.1
 backup_format='备份格式=2'
 state=/etc/tcp-tune
 config=/etc/sysctl.d/99-tcp-tune.conf
@@ -525,8 +525,6 @@ function read_buffer(index_, name, speed,    path, i, cap, release, version, est
         printf "@%s|%s %.0f|%s %.0f\n", name, prefix[index_], current[index_], defaults[index_], target[index_]
         printf "%s 目标上限 %.2f MiB\n", name, target[index_] / mib
     }
-    if (target[index_] > current[index_])
-        increase += target[index_] - current[index_]
 }
 
 function mem_target(value, tier, estimate, required,    goal) {
@@ -568,14 +566,11 @@ function plan_tcp_mem(    path, low_mib, base, pages, low, pressure, high, used)
     pressure = mem_target($2, base * 1.5, pages / 16, 0)
     high = mem_target($3, base * 2.25, pages * 3 / 32, 0)
     pressure_bytes = pressure * page_size
+    high_bytes = high * page_size
     printf "@tcp_mem|%s %s %s|%.0f %.0f %.0f\n", $1,$2,$3,low,pressure,high
     if ($1 == low && $2 == pressure && $3 == high) {
         print "tcp_mem 保持当前值（页）", $1, $2, $3
         return 0
-    }
-    if (($1 < low || $2 < pressure || $3 < high) && available - increase < 2 * high * page_size) {
-        print "无法生成 tcp_mem（可用内存不足）"
-        return 1
     }
     if ($1 > low || $2 > pressure || $3 > high) {
         used = tcp_pages_used()
@@ -613,7 +608,7 @@ BEGIN {
     }
     while ((getline < "/proc/meminfo") > 0) {
         if ($1 == "MemTotal:") total = $2 * 1024
-        if ($1 == "MemAvailable:") available = $2 * 1024
+        if ($1 == "MemAvailable:" && $2 ~ /^[0-9]+$/) available = $2 * 1024
     }
     close("/proc/meminfo")
 
@@ -626,9 +621,6 @@ BEGIN {
             incomplete = 1
         } else if (target[i] == current[i] && prefix[i] == defaults[i]) {
             printf "%s 保持当前上限 %.0f （字节）\n", names[i], current[i]
-        } else if (target[i] > current[i] && (available == "" || increase > available)) {
-            print names[i], (available == "" ? "无法读取可用内存" : "上限增量超过可用内存")
-            incomplete = 1
         } else {
             if (prefix[i] != defaults[i]) print "注意：将恢复 " names[i] " 的 Linux 默认最小值和初始值"
             if (target[i] < current[i]) print "注意：将降低 " names[i] " 上限"
@@ -637,6 +629,12 @@ BEGIN {
         }
     }
     if (!incomplete && adjust_tcp_mem) incomplete = plan_tcp_mem()
+    if (!incomplete) {
+        if (available == "")
+            print "注意：无法读取可用内存，请核实当前内存压力。"
+        else if (available < caps || available < 2 * high_bytes)
+            printf "注意：当前可用内存较低（%.2f MiB），请关注高并发下的内存压力。\n", available/mib
+    }
     if (!incomplete && caps) {
         if (!adjust_tcp_mem && (getline < (proc "/tcp_mem")) == 1 && NF == 3)
             pressure_bytes = $2 * page_size
