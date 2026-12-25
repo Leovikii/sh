@@ -1,15 +1,6 @@
 # Debian 工具
 
-## TCP 调优
-
-[`tcp-tune.sh`](./tcp-tune.sh) 显示 TCP 状态，恢复所选方向的 Linux 默认最小值和初始值，双向调整收发上限和全局内存阈值。容差为 5%，收发上限至少覆盖两倍带宽时延积。确认应用时设置默认 BBR + FQ，OpenWrt 保留原拥塞控制和队列。
-
-```sh
-curl -fsSLO https://raw.githubusercontent.com/Leovikii/sh/main/debian/tcp-tune.sh
-sudo sh tcp-tune.sh            # 交互调优
-sh tcp-tune.sh --status        # 查看状态
-sudo sh tcp-tune.sh --restore  # 恢复上次配置
-```
+TCP 调优脚本和使用说明已移至 [`tcp-tune/`](../tcp-tune/)。
 
 ## 一键安装 Docker 和 Caddy
 
