@@ -1,6 +1,7 @@
 #!/bin/sh
 
-version=0.1.0-alpha.10
+version=0.1.0
+backup_format='备份格式=2'
 state=/etc/tcp-tune
 config=/etc/sysctl.d/99-tcp-tune.conf
 proc=/proc/sys/net/ipv4
@@ -17,11 +18,13 @@ fi
 usage() {
     printf '%s\n' \
         'sh tcp-tune.sh    打开菜单' \
-        'sh tcp-tune.sh [--apply] [--tcp-mem] --rtt MS [--receive MBPS] [--send MBPS]' \
+        'sh tcp-tune.sh [--apply [-y|--yes]] [--tcp-mem] --rtt MS [--receive MBPS] [--send MBPS]' \
         'RTT 填常见上沿，单位 ms。接收和发送按本机视角填写，单位 Mbps，至少填一项。' \
         'sh tcp-tune.sh [--apply] --tcp-mem    跳过收发缓冲区，调整全局 TCP 内存阈值' \
         '所选方向恢复 Linux 默认最小值和初始值。收发上限及全局阈值容差 5%，收发上限至少为两倍 BDP。' \
         '应用时同时设置默认 BBR + FQ（OpenWrt 除外）。' \
+        '菜单默认检查 tcp_mem，命令行需指定 --tcp-mem。-y / --yes 仅与 --apply 同用，跳过确认。' \
+        '-V / --version 查看版本。--restore-baseline 恢复首次基线。' \
         '携带参数时默认预览。--apply 确认后应用，--restore 恢复，--status 查看当前状态和备份。'
 }
 
@@ -36,12 +39,19 @@ setting_path() {
 show_status() {
     for key in tcp_congestion_control default_qdisc tcp_rmem tcp_wmem tcp_mem; do
         setting_path "$key"
-        value=$(cat "$path" 2>/dev/null) || value=不可用
+        value=$(run cat "$path" 2>/dev/null) || value=不可用
         case $key in
             tcp_mem) unit='（页）' ;;
             tcp_rmem|tcp_wmem) unit='（字节）' ;;
             *) unit= ;;
         esac
+        if [ "$value" != 不可用 ] && [ "$key" != default_qdisc ] && [ "$key" != tcp_congestion_control ]; then
+            scale=1
+            if [ "$key" = tcp_mem ]; then scale=$(detect_page_size) || scale=0; fi
+            if [ "$scale" -gt 0 ]; then
+                unit="$unit$(printf '%s\n' "$value" | run awk -v n="$scale" '{printf " %.2f / %.2f / %.2f MiB", $1*n/1048576,$2*n/1048576,$3*n/1048576}')"
+            fi
+        fi
         printf '%-24s %s%s\n' "$key" "$value" "$unit"
     done
     if [ -n "$openwrt" ]; then
@@ -53,6 +63,7 @@ menu() {
     while :; do
         printf '\nTCP 调优 %s\n' "$version"
         show_status
+        is_root || printf '%s\n' '当前仅可预览，应用需 root 权限。'
         printf '\n1. 开始调优\n'
         can_restore=
         if (latest_backup && [ -n "$previous" ]) 2>/dev/null; then
@@ -88,6 +99,7 @@ menu() {
         fi
         adjust_tcp_mem=1
         (configure guided)
+        printf '%s\n' '---------- 调优结束 ----------'
     done
 }
 
@@ -141,20 +153,28 @@ latest_backup() {
         backup.??????) ;;
         *) fail '备份索引无效' ;;
     esac
-    [ -f "$state/$previous/metadata" ] && [ -s "$state/$previous/runtime" ] || fail '备份不完整'
-    IFS= read -r schema < "$state/$previous/metadata" || fail '无法读取备份元数据'
-    [ "$schema" = '备份格式=1' ] || fail '不支持此备份格式'
+    validate_backup "$state/$previous"
+    [ -s "$state/$previous/applied" ] || fail '上次备份缺少应用配置'
+}
+
+validate_backup() {
+    if [ ! -f "$1/metadata" ] || [ ! -s "$1/runtime" ]; then fail '备份不完整'; fi
+    IFS= read -r schema < "$1/metadata" || fail '无法读取备份元数据'
+    [ "$schema" = "$backup_format" ] || fail '不支持此备份格式'
+    # 在替换配置或写入任何内核参数前检查整份运行值。
+    write_runtime check < "$1/runtime" || fail '备份运行值无效'
 }
 
 cleanup() {
     [ -z "$config_tmp" ] || run rm -f "$config_tmp"
     [ -z "$index_tmp" ] || run rm -f "$index_tmp"
     [ -z "$stage" ] || forget "$stage"
+    [ -z "$base_tmp" ] || forget "$base_tmp"
     run rmdir "$lock"
 }
 
 is_root() {
-    while read -r field real effective rest; do
+    while read -r field _ effective _; do
         if [ "$field" = Uid: ]; then
             [ "$effective" = 0 ]
             return
@@ -164,17 +184,21 @@ is_root() {
 }
 
 start_write() {
+    stage='' config_tmp='' index_tmp='' base_tmp=''
     is_root || fail '请以 root 运行'
     umask 077
     run mkdir "$lock" 2>/dev/null || fail "无法取得锁，检查 $lock"
     trap cleanup 0
     trap 'exit 1' HUP INT TERM
-    run mkdir -p "$state" "${config%/*}" || fail '无法创建配置目录'
+    [ ! -L "$state" ] || fail '备份目录不能是符号链接'
+    run mkdir -p "$state" || fail '无法创建备份目录'
+    run chmod 0700 "$state" || fail '无法保护备份目录'
+    run mkdir -p -m 0755 "${config%/*}" || fail '无法创建配置目录'
     latest_backup
 }
 
 forget() {
-    run rm -f "$1/metadata" "$1/runtime" "$1/config" || return 1
+    run rm -f "$1/merged" "$1/applied" "$1/metadata" "$1/runtime" "$1/config" || return 1
     run rmdir "$1"
 }
 
@@ -195,22 +219,32 @@ write_runtime() {
             tcp_congestion_control|default_qdisc)
                 [ -z "$openwrt$initial$high$extra" ] || return 1
                 case $low in ''|*[!a-zA-Z0-9_-]*) return 1 ;; esac
-                current=$(cat "$path") || return 1
+                [ "${1-}" != check ] || continue
+                current=$(run cat "$path") || return 1
                 [ "$current" != "$low" ] || continue
-                if ! printf '%s\n' "$low" > "$path" || [ "$(cat "$path")" != "$low" ]; then
+                if ! printf '%s\n' "$low" > "$path" || [ "$(run cat "$path")" != "$low" ]; then
                     printf '无法设置 %s = %s，请检查内核支持和写入权限\n' "$key" "$low" >&2
                     return 1
                 fi
                 continue ;;
         esac
-        case $low:$initial:$high in *[!0-9:]*) return 1 ;; esac
+        case $low$initial$high in *[!0-9]*) return 1 ;; esac
         [ -n "$low" ] && [ -n "$initial" ] && [ -n "$high" ] && [ -z "$extra" ] || return 1
+        [ "${1-}" != check ] || continue
         printf '%s %s %s\n' "$low" "$initial" "$high" > "$path" || return 1
+        run awk -v a="$low" -v b="$initial" -v c="$high" '
+            NR == 1 && NF == 3 && $1 == a && $2 == b && $3 == c { ok=1 }
+            END { exit !(ok && NR == 1) }' "$path" || {
+            printf '%s 回读校验失败\n' "$key" >&2
+            return 1
+        }
     done
+    [ -z "$key$low$initial$high$extra" ]
 }
 
 restore_backup() {
     backup=$1
+    [ ! -d "$config" ] || return 1
     original=
     while IFS= read -r line; do
         case $line in 原配置=*) original=${line#*=}; break ;; esac
@@ -227,44 +261,63 @@ restore_backup() {
     write_runtime < "$backup/runtime"
 }
 
-apply_config() {
-    updates=$(printf '%s\n' "$plan" | run awk '
-    $1 == "net.ipv4.tcp_congestion_control" && $4 == "bbr" { print "tcp_congestion_control bbr" }
-    $1 == "net.core.default_qdisc" && $4 == "fq" { print "default_qdisc fq" }
-    /^net\.ipv4\.tcp_([rw]mem|mem) / && $5 == "->" {
-        sub(/^net\.ipv4\./, "", $1)
-        print $1, $6, $7, $8
-    }')
-    [ -n "$updates" ] || fail '没有可应用的配置'
-
-    config_tmp=$(run mktemp "${config%/*}/.tcp-tune.XXXXXX") || fail '无法创建临时配置'
-    original=无
-    config_source=/dev/null
-    if [ -e "$config" ] || [ -L "$config" ]; then
-        [ -f "$config" ] && [ ! -L "$config" ] || fail "配置文件无效 $config"
-        original=有
-        config_source=$config
+# 首次修改某个键时记录它的原值，后续修改不覆盖该值。
+save_baseline() {
+    base=$state/baseline
+    if [ ! -d "$base" ]; then
+        base_tmp=$(run mktemp -d "$state/base.XXXXXX") || return 1
+        for part in runtime metadata config; do
+            [ -f "$snapshot/$part" ] || continue
+            run cp -p "$snapshot/$part" "$base_tmp/$part" || return 1
+        done
+        run mv "$base_tmp" "$base" || return 1
+        base_tmp=
+        return 0
     fi
-    printf '%s\n' "$updates" | run awk -v source="$config_source" '
-        {
-            prefix = ($1 == "default_qdisc" ? "net.core." : "net.ipv4.")
-            key = prefix $1
-            order[NR] = key
-            sub(/^[^ ]+ /, "")
-            changes[key] = key " = " $0
-        }
-        END {
-            while ((result = (getline line < source)) > 0) {
-                key = line
-                sub(/^[[:space:]-]*/, "", key)
-                sub(/[[:space:]=].*$/, "", key)
-                gsub(/\//, ".", key)
-                if (!(key in changes)) print line
+    run awk '!seen[$1]++' "$base/runtime" "$snapshot/runtime" > "$snapshot/merged" &&
+        run mv -f "$snapshot/merged" "$base/runtime"
+}
+
+rollback() {
+    trap '' HUP INT TERM
+    if restore_backup "$snapshot" && publish "$previous"; then
+        forget "$snapshot"
+        fail '应用失败或中断，已恢复原值'
+    fi
+    fail "恢复失败，备份已保留在 $snapshot，请运行 --restore"
+}
+
+apply_config() {
+    original=无
+    [ "$source" = /dev/null ] || original=有
+    if [ -n "$files" ]; then
+        config_tmp=$(run mktemp "${config%/*}/.tcp-tune.XXXXXX") || fail '无法创建临时配置'
+        if [ "$original" = 有 ]; then
+            run cp -p "$config" "$config_tmp" || fail '无法保留配置权限'
+        else
+            run chmod 0644 "$config_tmp" || fail '无法设置配置权限'
+        fi
+        printf '%s\n' "$files" | run awk -v source="$source" '
+            {
+                prefix = ($1 == "default_qdisc" ? "net.core." : "net.ipv4.")
+                key = prefix $1
+                order[NR] = key
+                sub(/^[^ ]+ /, "")
+                changes[key] = key " = " $0
             }
-            if (result < 0) exit 1
-            for (i = 1; i <= NR; i++) print changes[order[i]]
-        }
-    ' > "$config_tmp" || fail '无法生成配置'
+            END {
+                while ((result = (getline line < source)) > 0) {
+                    key = line
+                    sub(/^[[:space:]-]*/, "", key)
+                    sub(/[[:space:]=].*$/, "", key)
+                    gsub(/\//, ".", key)
+                    if (!(key in changes)) print line
+                }
+                if (result < 0) exit 1
+                for (i = 1; i <= NR; i++) print changes[order[i]]
+            }
+        ' > "$config_tmp" || fail '无法生成配置'
+    fi
     stage=$(run mktemp -d "$state/backup.XXXXXX") || fail '无法创建备份'
     while IFS=' ' read -r key rest; do
         setting_path "$key" || fail '未知内核参数'
@@ -278,99 +331,115 @@ apply_config() {
 $updates
 EOF
     if [ "$original" = 有 ]; then
-        if [ "$(show_file "$config")" = "$(show_file "$config_tmp")" ] &&
-            [ "$updates" = "$(show_file "$stage/runtime")" ]; then
-            printf '%s\n' '配置已生效'
-            return 0
-        fi
         run cp -p "$config" "$stage/config" || fail '无法备份原配置'
     fi
+    expected=${config_tmp:-$config}
+    run cp -p "$expected" "$stage/applied" || fail '无法保存应用配置'
     stamp=未知
     if has_tool date; then
         stamp=$(run date -u '+%Y-%m-%dT%H:%M:%SZ') || stamp=未知
     fi
-    printf '%s\n' '备份格式=1' "脚本版本=$version" "备份时间=$stamp" "原配置=$original" \
+    printf '%s\n' "$backup_format" "脚本版本=$version" "备份时间=$stamp" "原配置=$original" \
         "配置路径=$config" "RTT(ms)=$rtt" "接收(Mbps)=$receive" "发送(Mbps)=$send" \
         > "$stage/metadata" || fail '无法保存备份元数据'
     snapshot=$stage
     stage=
     publish "${snapshot##*/}" || fail "无法更新备份索引，备份位于 $snapshot"
 
-    if printf '%s\n' "$updates" | write_runtime && run mv -f "$config_tmp" "$config"; then
-        config_tmp=
-        [ -z "$previous" ] || forget "$state/$previous" || printf '%s\n' '旧备份清理失败' >&2
-        printf '%s\n' '已应用 TCP 配置'
-    elif run rm -f "$config_tmp" && restore_backup "$snapshot" && publish "$previous"; then
-        forget "$snapshot"
-        fail '应用失败，已恢复原值'
-    else
-        fail '应用失败，备份已保留，请运行 --restore'
+    trap rollback HUP INT TERM
+    if [ -n "$runtime" ]; then
+        write_runtime <<EOF || rollback
+$runtime
+EOF
     fi
+    if [ -n "$files" ]; then
+        run mv -f "$config_tmp" "$config" || rollback
+        config_tmp=
+    fi
+    save_baseline || rollback
+    trap 'exit 1' HUP INT TERM
+    [ -z "$previous" ] || forget "$state/$previous" || printf '%s\n' '旧备份清理失败' >&2
+    printf '%s\n' '已应用 TCP 配置，拥塞控制及缓冲区默认值主要影响新建连接。'
+}
+
+restore_selected() {
+    require_tools awk cat mkdir rmdir rm mktemp cp mv chmod
+    start_write
+    selected=$state/$previous
+    if [ "$1" = --restore-baseline ]; then
+        selected=$state/baseline
+        [ -d "$selected" ] || fail '没有可恢复的首次基线'
+        validate_backup "$selected"
+    elif [ -z "$previous" ]; then
+        fail '没有可恢复的备份'
+    fi
+    if [ -z "$previous" ] ||
+        [ ! -f "$config" ] || [ -L "$config" ] || ! has_tool cmp ||
+        ! run cmp -s "$state/$previous/applied" "$config"; then
+        printf '配置已变更或无法核实，恢复将覆盖或删除整个 %s 并还原运行值。继续？ [y/N] ' "$config"
+        IFS= read -r answer || return 0
+        case $answer in y|Y) ;; *) return 0 ;; esac
+    fi
+    restore_backup "$selected" || fail '恢复失败，备份已保留'
+    publish '' || fail '配置已恢复，无法清理备份索引'
+    [ -z "$previous" ] || forget "$state/$previous" || fail '配置已恢复，无法清理备份文件'
+    if [ "$selected" = "$state/baseline" ]; then
+        forget "$selected" || fail '首次基线已恢复，无法清理备份文件'
+    fi
+    printf '%s\n' '已恢复'
 }
 
 main() {
+yes=
+require_tools awk cat
 case ${1-} in
     '') menu; exit $? ;;
     -h|--help) usage; exit 0 ;;
     -V|--version) printf '%s\n' "$version"; exit 0 ;;
-    --status|--restore)
+    --restore|--restore-baseline)
         [ "$#" -eq 1 ] || fail '此操作无需其他参数'
-        if [ "$1" = --restore ]; then
-            [ ! -d "$state" ] || [ -x "$state" ] || fail '请以 root 恢复备份'
-        else
-            show_status
-            [ ! -d "$state" ] || [ -x "$state" ] || { printf '%s\n' '请以 root 查看备份'; exit 0; }
-        fi
+        restore_selected "$1"
+        exit $?
+        ;;
+    --status)
+        [ "$#" -eq 1 ] || fail '此操作无需其他参数'
+        show_status
+        [ ! -d "$state" ] || [ -x "$state" ] || { printf '%s\n' '请以 root 查看备份'; exit 0; }
         latest_backup
+        if [ -d "$state/baseline" ]; then printf '%s\n' '可用 --restore-baseline 恢复首次基线'; fi
         if [ -z "$previous" ]; then
-            printf '%s\n' '没有可恢复的备份'
-        elif [ "$1" = --status ]; then
-            printf '备份目录 %s/%s\n' "$state" "$previous"
-            show_file "$state/$previous/metadata" && show_file "$state/$previous/runtime" || fail '无法读取备份'
+            printf '%s\n' '没有上次配置备份'
         else
-            require_tools mkdir rmdir rm mktemp cp mv
-            start_write
-            [ -n "$previous" ] || fail '没有可恢复的备份'
-            restore_backup "$state/$previous" || fail '恢复失败，备份已保留'
-            publish '' || fail '配置已恢复，无法清理备份索引'
-            forget "$state/$previous" || fail '配置已恢复，无法清理备份文件'
-            printf '%s\n' '已恢复'
+            printf '备份目录 %s/%s\n' "$state" "$previous"
+            show_file "$state/$previous/metadata" || fail '无法读取备份'
+            show_file "$state/$previous/runtime" || fail '无法读取备份'
         fi
         exit 0
         ;;
 esac
 
-mode=plan rtt= receive= send= adjust_tcp_mem= role= down= up=
+mode=plan rtt='' receive='' send='' adjust_tcp_mem=''
 while [ "$#" -gt 0 ]; do
     case $1 in
+        -y|--yes) yes=1; shift; continue ;;
         --apply) mode=apply; shift; continue ;;
         --tcp-mem) adjust_tcp_mem=1; shift; continue ;;
+        --rtt|--receive|--send) ;;
+        *) printf '未知选项 %s\n' "$1" >&2; exit 2 ;;
     esac
     if [ "$#" -lt 2 ] || [ -z "$2" ]; then
         printf '缺少 %s 的值\n' "$1" >&2
         exit 2
     fi
     case $1 in
-        --role) role=$2 ;;
         --rtt) rtt=$2 ;;
         --receive) receive=$2 ;;
         --send) send=$2 ;;
-        --down) down=$2 ;;
-        --up) up=$2 ;;
-        *) printf '未知选项 %s\n' "$1" >&2; exit 2 ;;
     esac
     shift 2
 done
 
-if [ -n "$role$down$up" ]; then
-    [ -n "$down$up" ] || fail '--role 需要 --down 或 --up'
-    [ -z "$receive$send" ] || fail '--receive / --send 请与旧版 --role / --down / --up 分开使用'
-    case $role in
-        client) receive=$down; send=$up ;;
-        server) receive=$up; send=$down ;;
-        *) printf '%s\n' '--role 必须是 client 或 server' >&2; exit 2 ;;
-    esac
-fi
+[ -z "$yes" ] || [ "$mode" = apply ] || fail '--yes 仅与 --apply 同用'
 configure "$mode"
 }
 
@@ -394,8 +463,12 @@ detect_page_size() {
         }
         {
             position = (NR - 1) % width
-            if (header[6] == 1) word += $1 * 256 ^ position
-            else word = word * 256 + $1
+            if (header[6] == 1) {
+                # 部分 BusyBox awk 未启用幂运算。
+                if (!position) factor = 1
+                word += $1 * factor
+                factor *= 256
+            } else word = word * 256 + $1
             if (position != width - 1) next
             if (NR % (2 * width)) tag = word
             else if (tag == 6 && word > 0) { printf "%.0f\n", word; exit }
@@ -440,11 +513,17 @@ function read_buffer(index_, name, speed,    path, i, cap, release, version, est
     }
     estimate = (total / 128 < cap ? total / 128 : cap)
     required = 2 * speed * rtt * 125
+    printf "%s 2×BDP %.3f MiB\n", name, required / mib
     for (i = 1; i <= tier_count; i++) {
         if (tiers[i] * mib >= required) {
             target[index_] = mem_target(current[index_], tiers[i] * mib, estimate, required)
             break
         }
+    }
+    if (target[index_]) {
+        caps += target[index_]
+        printf "@%s|%s %.0f|%s %.0f\n", name, prefix[index_], current[index_], defaults[index_], target[index_]
+        printf "%s 目标上限 %.2f MiB\n", name, target[index_] / mib
     }
     if (target[index_] > current[index_])
         increase += target[index_] - current[index_]
@@ -485,9 +564,11 @@ function plan_tcp_mem(    path, low_mib, base, pages, low, pressure, high, used)
     }
     close(path)
     # 用 MemTotal 近似内核启动时可用于缓冲区的页数。
-    low = mem_target($1, base, pages * 3 / 64)
-    pressure = mem_target($2, base * 1.5, pages / 16)
-    high = mem_target($3, base * 2.25, pages * 3 / 32)
+    low = mem_target($1, base, pages * 3 / 64, 0)
+    pressure = mem_target($2, base * 1.5, pages / 16, 0)
+    high = mem_target($3, base * 2.25, pages * 3 / 32, 0)
+    pressure_bytes = pressure * page_size
+    printf "@tcp_mem|%s %s %s|%.0f %.0f %.0f\n", $1,$2,$3,low,pressure,high
     if ($1 == low && $2 == pressure && $3 == high) {
         print "tcp_mem 保持当前值（页）", $1, $2, $3
         return 0
@@ -556,47 +637,144 @@ BEGIN {
         }
     }
     if (!incomplete && adjust_tcp_mem) incomplete = plan_tcp_mem()
+    if (!incomplete && caps) {
+        if (!adjust_tcp_mem && (getline < (proc "/tcp_mem")) == 1 && NF == 3)
+            pressure_bytes = $2 * page_size
+        if (pressure_bytes && caps >= pressure_bytes)
+            printf "注意：所选方向上限合计 %.2f MiB 达到或超过全局压力线 %.2f MiB。上限并非预分配量，小内存设备请关注并发占用。\n", caps/mib, pressure_bytes/mib
+    }
     exit (incomplete ? 1 : 0)
 }' || return $?
 if [ -z "$openwrt" ]; then
     for key in tcp_congestion_control default_qdisc; do
         setting_path "$key"
-        current=$(cat "$path") || fail "无法读取 $key"
+        current=$(run cat "$path") || fail "无法读取 $key"
         case $current in ''|*[!a-zA-Z0-9_-]*) fail "$key 当前值无效" ;; esac
         case $key in
             tcp_congestion_control) name=net.ipv4.tcp_congestion_control target=bbr ;;
             default_qdisc) name=net.core.default_qdisc target=fq ;;
         esac
+        printf '@%s|%s|%s\n' "$key" "$current" "$target"
         if [ "$current" = "$target" ]; then
             printf '%s 保持 = %s\n' "$name" "$target"
         else
+            if [ "$target" = bbr ]; then
+                run awk '{for(i=1;i<=NF;i++) if ($i=="bbr") found=1} END {exit !found}' "$proc/tcp_available_congestion_control" 2>/dev/null ||
+                    printf '%s\n' '未确认 BBR 支持，模块可能尚未加载。'
+            elif [ ! -d /sys/module/sch_fq ]; then
+                printf '%s\n' '未确认 FQ 支持，模块可能内置或尚未加载。'
+            fi
             printf '%s %s -> %s\n' "$name" "$current" "$target"
         fi
     done
-    printf '%s\n' '将持久化 BBR 和 FQ 默认值。现有网卡队列保持不变。'
+    printf '%s\n' '检查 BBR 和 FQ 默认值。现有网卡队列保持不变。'
 fi
 }
 
-start_application() {
-    require_tools awk mkdir rmdir rm mktemp cp mv
-    start_write
+prepare_plan() {
+    raw=$(calculate)
+    result=$?
+    if [ "$1" = preview ]; then
+        printf '%s\n' "$raw" | run awk '!/^@/'
+    fi
+    [ "$result" -eq 0 ] || return "$result"
+    source=/dev/null
+    if [ -e "$config" ] || [ -L "$config" ]; then
+        if [ ! -f "$config" ] || [ -L "$config" ]; then fail "配置文件无效 $config"; fi
+        source=$config
+        [ -r "$config" ] || source=''
+    fi
+    plan=$(printf '%s\n' "$raw" | run awk -F'|' -v source="$source" '
+        BEGIN {
+            rc = -1
+            while (source != "" && (rc = (getline line < source)) > 0) {
+                sub(/^[[:space:]-]*/, "", line)
+                key = line
+                sub(/[[:space:]=].*$/, "", key)
+                gsub(/\//, ".", key)
+                sub(/^[^[:space:]=]+[[:space:]=]+/, "", line)
+                sub(/[[:space:]]+$/, "", line)
+                gsub(/[[:space:]]+/, " ", line)
+                saved[key] = line
+                count[key]++
+            }
+        }
+        /^@/ {
+            name = substr($1,2)
+            key = (name == "default_qdisc" ? "net.core." : "net.ipv4.") name
+            if (rc < 0) disk = "unknown"
+            else disk = (count[key] != 1 || saved[key] != $3) ? "file" : ""
+            print name "|" $2 "|" $3 "|" disk
+        }') || fail '无法核对持久化参数'
+    updates='' runtime='' files=''
+    while IFS='|' read -r key old new disk; do
+        [ -n "$key" ] || continue
+        if [ "$disk" = unknown ]; then
+            if is_root; then fail "无法读取 $config"; fi
+            printf '无法核实 %s 持久化值，请以 root 查看\n' "$key"
+        fi
+        [ "$old" != "$new" ] || [ -n "$disk" ] || continue
+        updates="$updates${updates:+$newline}$key $new"
+        if [ "$old" != "$new" ]; then
+            runtime="$runtime${runtime:+$newline}$key $new"
+        fi
+        if [ "$disk" = file ]; then
+            files="$files${files:+$newline}$key $new"
+            [ "$1" != preview ] || printf '待持久化 %s = %s\n' "$key" "$new"
+        fi
+    done <<EOF
+$plan
+EOF
+}
+
+check_conflicts() {
+    set --
+    for file in /etc/sysctl.d/*.conf /etc/sysctl.conf; do
+        if [ "$file" = "$config" ] || [ ! -f "$file" ] || [ ! -r "$file" ]; then continue; fi
+        set -- "$@" "$file"
+    done
+    [ "$#" -gt 0 ] || return 0
+    run awk -v plan="$plan" '
+        BEGIN {
+            n = split(plan, rows, "\n")
+            for (i=1; i<=n; i++) {
+                split(rows[i], fields, /[|]/)
+                key = (fields[1]=="default_qdisc" ? "net.core." : "net.ipv4.") fields[1]
+                wanted[key] = fields[3]
+            }
+        }
+        {
+            sub(/^[[:space:]-]*/, "")
+            gsub(/\//, ".")
+            gsub(/=/, " ")
+            key=$1
+            $1=""
+            sub(/^ /,"")
+            if (key in wanted && $0 != wanted[key])
+                print "注意：" FILENAME " 中的 " key " 值不同，加载顺序可能影响重启结果"
+        }' "$@"
 }
 
 configure() {
-    require_tools awk
-    plan=$(calculate)
-    result=$?
-    [ -z "$plan" ] || printf '\n%s\n' "$plan"
-    [ "$result" -eq 0 ] || return "$result"
-
+    prepare_plan preview || return $?
+    check_conflicts
+    if [ -z "$updates" ]; then printf '%s\n' '配置已生效'; return 0; fi
     [ "$1" != plan ] || return 0
-    case $plan in *net.ipv4.*) ;; *) return 0 ;; esac
-    printf '\n备份原配置并立即应用上述 TCP 参数？ [y/N] '
-    IFS= read -r answer || return 0
-    case $answer in y|Y) ;; *) return 0 ;; esac
-    start_application
-    checked_plan=$(calculate) || fail '无法重新生成配置，请重新开始调优'
-    [ "$checked_plan" = "$plan" ] || fail '系统参数已变化，请重新开始调优'
+    if ! is_root; then
+        [ "$1" = guided ] && return 0
+        fail '请以 root 运行'
+    fi
+    if [ -z "$yes" ]; then
+        printf '\n备份原配置并立即应用上述 TCP 参数？ [y/N] '
+        IFS= read -r answer || return 0
+        case $answer in y|Y) ;; *) return 0 ;; esac
+    fi
+    require_tools awk cat mkdir rmdir rm mktemp cp mv chmod
+    start_write
+    if [ -n "$previous" ] || [ -e "$state/baseline" ]; then validate_backup "$state/baseline"; fi
+    confirmed=$plan
+    prepare_plan locked || fail '无法重新生成配置，请重新开始调优'
+    [ "$confirmed" = "$plan" ] || fail '系统参数已变化，请重新开始调优'
     apply_config
 }
 
